@@ -155,20 +155,32 @@ QUIZ = [
 
 # ──────────────────────────── 시뮬레이션 로직 ────────────────────────────
 def simulate(P, T0, R1, BONUS, C_pct, S_pct):
-    """계약 1건 기준 시나리오별 (1차년 수령액, 총수령액). 금액 단위: P와 동일(만원)."""
+    """계약 1건 기준 시나리오별 (1차년 수령액, 총수령액). 금액 단위: P와 동일(만원).
+
+    분급 산식: 금융위 고시 제2026-3호(감독규정 제4-32조 제11·12항) 기준.
+      · 선지급수수료 총액 ≤ 계약체결비용 100% — 1차년 1,200% 초과분은 13회차 이월
+      · 유지관리수수료 = 매월 계체비의 1.5%(4년 특례기) / 0.8%(7년) — 월 상한만 적용
+        (4년간 72%·7년간 67.2%로 월 상한이 총량 한도 100%보다 먼저 묶임)
+      · 장기유지수수료 = 5년 이상 유지 시 월 0.4% → 4년 분급기에는 미발생
+      · 공통비(월 0.4%)는 GA 운영비로 1,200% 캡 산정에만 반영(설계사 소득 아님)
+    """
     C = P * C_pct / 100.0
-    S = min(P * S_pct / 100.0, C)          # 선지급 ≤ 계약체결비용 100%
+    S = min(P * S_pct / 100.0, C)          # 선지급 총액 ≤ 계약체결비용 100%
     cur1 = P * T0 / 100.0 * R1 / 100.0 + P * BONUS / 100.0
     curT = P * T0 / 100.0 + P * BONUS / 100.0
     cap1 = min(cur1, P * 12)               # 1,200% 룰 (보장성, 증권 단위)
-    m4 = min(C * 0.015, C * 0.90 / 48)     # 4년 분급: 월 1.5% 이내, 총량 90%
-    m7 = min(C * 0.008, C * 1.00 / 84)     # 7년 분급: 월 0.8% 이내, 총량 100%
-    l7 = C * 0.004                         # 장기유지(5년↑, 61~84차월 가정)
+    m4 = C * 0.015                         # 4년 분급: 유지관리 월 1.5% (48개월=72%)
+    m7 = C * 0.008                         # 7년 분급: 유지관리 월 0.8% (84개월=67.2%)
+    l7 = C * 0.004                         # 장기유지(5년↑, 61~84차월)
+    common_m = C * 0.004                   # 공통비 월 0.4% — 1,200% 캡에만 산입
+    # 1차년 선지급: 1,200% − (유지관리+공통비 1차년분) 안에서, 초과분은 13회 이월
+    s4_y1 = max(0.0, min(S, P * 12 - (m4 + common_m) * 12))
+    s7_y1 = max(0.0, min(S, P * 12 - (m7 + common_m) * 12))
     return {
         "현행": (cur1, curT),
         "'26.7 (1,200%룰)": (cap1, min(curT, P * 12)),
-        "'27.1 (4년 분급)": (S + m4 * 12, S + m4 * 48),
-        "'29.1 (7년 분급)": (S + m7 * 12, S + m7 * 84 + l7 * 24),
+        "'27.1 (4년 분급)": (s4_y1 + m4 * 12, S + m4 * 48),
+        "'29.1 (7년 분급)": (s7_y1 + m7 * 12, S + m7 * 84 + l7 * 24),
     }
 
 
@@ -197,10 +209,24 @@ def arbitrage_table(P, fee, rates):
 
 
 # ──────────────────────────── 해약환급률표 로더 ────────────────────────────
-def _parse_rate_file(path: Path) -> pd.DataFrame | None:
-    """환급률표 파싱 — 헤더 이름으로 열을 찾아 양식 변형(선행 '구분' 열 등)에 대응.
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮"
 
-    필요 헤더: 회사명·상품명·납입기간(·종구분). 차월 열은 다음 행의 '1차월' 위치부터 최대 36개.
+
+def _norm_hdr(c) -> str:
+    """헤더 셀 정규화 — 생보 공통양식의 '①\\n회사명' 류도 '회사명'으로."""
+    import re as _re
+    s = str(c)
+    for ch in _CIRCLED:
+        s = s.replace(ch, "")
+    parts = [p.strip().replace(" ", "") for p in s.split("\n") if _re.search(r"[가-힣]", p)]
+    return parts[0] if parts else s.replace(" ", "").strip()
+
+
+def _parse_rate_file(path: Path) -> pd.DataFrame | None:
+    """환급률표 파싱 — 헤더 이름으로 열을 찾아 양식 변형에 대응.
+
+    지원: 손보 양식(단일 헤더행) + 생보 공통양식(①~⑧ 원문자·다단 헤더, 통합 시트).
+    필요 헤더: 회사명·상품명·납입기간(·종구분·상품코드). 차월 열은 '1차월' 위치부터 최대 36개.
     """
     try:
         raw = pd.read_excel(path, header=None, engine="openpyxl", sheet_name=0)
@@ -208,24 +234,33 @@ def _parse_rate_file(path: Path) -> pd.DataFrame | None:
         return None
     hdr = None
     for i in range(min(12, len(raw))):
-        vals = [str(c).replace(" ", "").strip() for c in raw.iloc[i] if pd.notna(c)]
-        if "회사명" in vals:
+        vals = [_norm_hdr(c) for c in raw.iloc[i] if pd.notna(c)]
+        if "회사명" in vals and any("상품명" in v for v in vals):
             hdr = i
             break
     if hdr is None or hdr + 2 >= len(raw):
         return None
-    header = [str(c).replace(" ", "").split("\n")[0].strip() if pd.notna(c) else ""
-              for c in raw.iloc[hdr]]
+    header = [_norm_hdr(c) if pd.notna(c) else "" for c in raw.iloc[hdr]]
 
     def col(name):
         return header.index(name) if name in header else None
 
     c_comp, c_prod, c_kind, c_term = col("회사명"), col("상품명"), col("종구분"), col("납입기간")
+    c_code = col("상품코드")
     if None in (c_comp, c_prod, c_term):
         return None
-    sub = [str(c).replace(" ", "").strip() if pd.notna(c) else "" for c in raw.iloc[hdr + 1]]
-    r0 = sub.index("1차월") if "1차월" in sub else c_term + 1
-    body = raw.iloc[hdr + 2:]
+    # '1차월' 위치: 헤더 다음 1~2행에서 탐색 (생보 양식은 차월행 아래 부터/까지 행이 더 있음)
+    r0, sub_row = None, None
+    for j in (hdr + 1, hdr + 2):
+        if j >= len(raw):
+            break
+        sub = [str(c).replace(" ", "").strip() if pd.notna(c) else "" for c in raw.iloc[j]]
+        if "1차월" in sub:
+            r0, sub_row = sub.index("1차월"), j
+            break
+    if r0 is None:
+        r0, sub_row = c_term + 1, hdr + 1
+    body = raw.iloc[sub_row + 1:]
     n_rate = max(0, min(36, body.shape[1] - r0))
     if n_rate == 0:
         return None
@@ -235,6 +270,8 @@ def _parse_rate_file(path: Path) -> pd.DataFrame | None:
         "종구분": body.iloc[:, c_kind] if c_kind is not None else "",
         "납입기간": body.iloc[:, c_term],
     })
+    if c_code is not None:
+        out["상품코드"] = body.iloc[:, c_code].astype(str).str.strip()
     for k in range(n_rate):
         out[f"{k + 1}차월"] = pd.to_numeric(body.iloc[:, r0 + k], errors="coerce")
     out = out.dropna(subset=["회사명", "상품명"])

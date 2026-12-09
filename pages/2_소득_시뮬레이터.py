@@ -35,16 +35,29 @@ with left:
         sel_key = "manual"
         first_pay = None
         if mode == "📂 실제 규정" and len(reg_df):
-            segs = list(dict.fromkeys(reg_df["세부구간"]))
+            # FA용 화면 — 실적구간은 FA 등급까지만 노출 (조직·팀 구간은 비공개)
+            segs = [s for s in dict.fromkeys(reg_df["세부구간"]) if "FA" in str(s)]
             seg = st.selectbox("실적구간(등급)", segs)
             sub = reg_df[reg_df["세부구간"] == seg]
             comp = st.selectbox("보험사", sorted(sub["보험사"].unique()))
             sub = sub[sub["보험사"] == comp]
             prod = st.selectbox("상품군", list(sub["상품군"]))
             row = sub[sub["상품군"] == prod].iloc[0]
-            conv = st.number_input("환산율 (%)", 10, 300, 100, 5,
-                                   help="규정 지급률은 '환산월초' 기준. 회사별 환산율을 입력하세요. "
-                                        "100% 초과 환산(예: 120%)도 입력 가능합니다.") / 100
+            # 환산율: 신전산 실계약(회사×상품군 중앙값) 자동 연동, 없으면 100%
+            conv_hit = None
+            try:
+                import monitor_store as _ms
+                conv_hit = _ms.lookup_conv_rate(comp, prod)
+            except Exception:
+                pass
+            conv_def = round(conv_hit[0] * 100) if conv_hit else 100
+            conv = st.number_input("환산율 (%)", 10, 300, conv_def, 5,
+                                   key=f"conv_{comp}_{prod}",
+                                   help="규정 지급률은 '환산월초' 기준. "
+                                        "신전산 실계약 데이터에서 자동 반영되며 직접 수정도 가능합니다.") / 100
+            if conv_hit:
+                st.caption(f"🔗 환산율 {conv_hit[0]*100:,.0f}% 자동 반영 — "
+                           f"신전산 실계약 {conv_hit[1]:,}건 중앙값")
             T0 = float(row["총계"]) * conv
             R1 = float(row["첫해비중"])
             first_pay = float(row["첫해지급"]) * conv
@@ -57,7 +70,7 @@ with left:
             st.warning("규정 파일이 없습니다. 아래에 업로드하거나 직접 입력을 사용하세요.")
             mode = "직접 입력"
 
-        with st.expander("⚙️ 세부 조건 (시상·계약체결비용·선지급)"):
+        with st.expander("⚙️ 세부 조건 — 규정·실계약 데이터로 자동 설정됨 (필요시만 조정)"):
             if mode == "직접 입력":
                 T0 = float(st.number_input("현행 총 수수료율 (%)", 100, 3000, 1300, 50))
                 R1 = float(st.number_input("1차년 지급 비중 (%)", 10, 100, 85, 5))
@@ -65,13 +78,19 @@ with left:
             else:
                 st.caption(f"총 수수료율 {T0:,.1f}% · 1차년 비중 {R1:.1f}% (규정값)")
                 c_def, s_def = round(T0), round(min(first_pay, T0))
-            BONUS = st.number_input("시상금 비율 (%)", 0, 1000, 200, 50)
+            BONUS = st.number_input("시상금 비율 (%)", 0, 1000, 200, 50,
+                                    help="시상은 월별 시상안에 따라 변동 — 유일한 수동 항목")
             C_pct = st.number_input("계약체결비용 (%)", 100.0, 3000.0, float(c_def), 50.0,
                                     key=f"C_{sel_key}",
-                                    help="개편 후 한도 기준. 규정 선택 시 '현행 총 수수료율과 동일' 가정")
+                                    help="상품별 표준해약공제액 한도로 산정 (금융당국 GA 재원 예시 1,250%). "
+                                         "FA 소득 기준이라 '현행 총 수수료율과 동일 배분' 가정")
             S_pct = st.number_input("선지급률 (%)", 0.0, 2000.0, float(s_def), 50.0,
                                     key=f"S_{sel_key}",
-                                    help="규정 선택 시 '현행 첫해 지급률과 동일' 가정")
+                                    help="선지급수수료 총액 ≤ 계약체결비용 100% (제4-32조 제11항). "
+                                         "1,200% 초과분은 13회차 이월 지급")
+            st.caption(f"🔗 자동 파생 — 유지관리수수료 월 {P*C_pct/100*0.015:,.1f}만"
+                       f"(계체비의 1.5%, 4년 72%) · 장기유지수수료는 5년 이상 유지부터라 "
+                       "4년 분급기 미발생 · 공통비(월 0.4%)는 GA 운영비로 소득 미산입")
 
         with st.expander("📤 수수료 규정 파일 업로드·관리"):
             doc_store.uploader_block(st, doc_store.REG_DIR,
@@ -142,11 +161,14 @@ with right:
                      use_container_width=True, hide_index=True)
         st.code(
             """현행 1차년      = P × 총수수료율 × 1차년비중 + P × 시상률
-'26.7 (1,200%)  = MIN(현행 1차년, P × 12)          ← 보장성, 증권번호 단위
-계약체결비용 C   = P × 계약체결비용률
-선지급 S        = MIN(P × 선지급률, C)             ← 선지급 ≤ 계약체결비용 100%
-4년 분급 월액    = MIN(C × 1.5%, C × 90% / 48)
-7년 분급 월액    = MIN(C × 0.8%, C × 100% / 84) , 장기유지(61~84차월) = C × 0.4%""",
+'26.7 (1,200%)  = MIN(현행 1차년, P × 12)            ← 보장성, 증권번호 단위
+계약체결비용 C   = P × 계약체결비용률                  ← 상품별 표준해약공제액 한도
+선지급 S 총액    = MIN(P × 선지급률, C)               ← 선지급 ≤ 계약체결비용 100% (제11항)
+1차년 선지급     = MIN(S, P×12 − 유지관리·공통비 1차년분) ← 초과분 13회차 이월
+유지관리 월액    = C × 1.5% (4년, 48개월=72%) / C × 0.8% (7년, 84개월=67.2%)   (제12항)
+장기유지(5년↑)  = C × 0.4%/월 (61차월~) — 4년 분급기 미발생
+공통비          = C × 0.4%/월 (총 19.2%) — GA 운영비, 1,200% 산정에만 포함
+※ 근거: 금융위 고시 제2026-3호 · 실수취 총량 = 계체비의 191.2% (선지급100+유지72+공통19.2)""",
             language="text")
 
     b1, _ = st.columns([1.3, 1.7])
@@ -161,7 +183,7 @@ tot7, totc = res["'29.1 (7년 분급)"][1], res["현행"][1]
 # 손익분기 차월: 계약 1건 기준, 분급 누적 수령액이 현행 첫해 수령액을 따라잡는 시점
 C_amt = P * C_pct / 100.0
 S_amt = min(P * S_pct / 100.0, C_amt)
-m4_amt = min(C_amt * 0.015, C_amt * 0.90 / 48)
+m4_amt = C_amt * 0.015                  # 유지관리 월 1.5% (고시 확정)
 t4 = (cur1 - S_amt) / m4_amt if m4_amt > 0 else 999
 if t4 <= 0:
     be_txt = "이 조건에서는 선지급만으로 이미 현행 첫해 수령액 이상이에요."
